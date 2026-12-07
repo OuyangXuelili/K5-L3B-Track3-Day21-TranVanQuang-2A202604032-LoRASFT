@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -39,6 +40,9 @@ class Config:
     out: str = "adapters/n21-lora"
     data: str | None = None                # free track: your own dataset (JSONL / hf:…); None = LogiX pool
     mask: str = "last"                     # free track: "last" (one row per assistant turn) | "all-assistant"
+    save_steps: int = 10                   # save a resumable Trainer checkpoint every N optimizer steps
+    save_total_limit: int = 2              # keep the two newest checkpoints
+    resume: bool = False                   # resume from the newest checkpoint under <out>/_ckpt
 
 
 def build_dataset(tok, cfg: Config):
@@ -128,7 +132,9 @@ def train(cfg: Config) -> dict:
     model.config.use_cache = False
     lcfg = LoraConfig(r=cfg.r, lora_alpha=cfg.alpha, lora_dropout=cfg.dropout,
                       target_modules=cfg.target_modules, task_type="CAUSAL_LM")
-    if dev.device == "cuda":                # MPS aborts with checkpointing; at batch 1 it does not need it
+    if dev.device == "cuda" or os.environ.get("N21_GRADIENT_CHECKPOINTING") == "1":
+        # CPU can opt in when memory is tight. MPS keeps the original path because
+        # checkpointing there is unstable on the supported runtimes.
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         model.enable_input_require_grads()  # checkpointing + frozen embeddings needs this with PEFT
     model = get_peft_model(model, lcfg)
@@ -140,6 +146,21 @@ def train(cfg: Config) -> dict:
     bs = cfg.batch_size or (2 if dev.device == "cuda" else 1)
     accum = max(1, cfg.effective_batch // bs)
     steps = math.ceil(len(ds) / (bs * accum) * cfg.epochs)
+    checkpoint_dir = ROOT / cfg.out / "_ckpt"
+
+    def checkpoint_number(path: Path) -> int:
+        try:
+            return int(path.name.rsplit("-", 1)[1])
+        except (IndexError, ValueError):
+            return -1
+
+    checkpoints = sorted((p for p in checkpoint_dir.glob("checkpoint-*") if p.is_dir()),
+                         key=checkpoint_number)
+    resume_from = checkpoints[-1] if cfg.resume and checkpoints and checkpoint_number(checkpoints[-1]) >= 0 else None
+    if cfg.resume and resume_from:
+        print(f"resuming from checkpoint: {resume_from}")
+    elif cfg.resume:
+        print(f"no checkpoint found under {checkpoint_dir}; starting from the base model")
     log: list[dict] = []
 
     class Log(TrainerCallback):
@@ -150,23 +171,25 @@ def train(cfg: Config) -> dict:
                 print(f"  step {state.global_step}/{steps}  loss {logs['loss']:.4f}  eta {eta / 60:.1f} min", flush=True)
 
     args = TrainingArguments(
-        output_dir=str(ROOT / cfg.out / "_ckpt"), per_device_train_batch_size=bs,
+        output_dir=str(checkpoint_dir), per_device_train_batch_size=bs,
         gradient_accumulation_steps=accum, learning_rate=cfg.lr, num_train_epochs=cfg.epochs,
-        lr_scheduler_type="cosine", warmup_steps=cfg.warmup_steps, logging_steps=5, save_strategy="no",
+        lr_scheduler_type="cosine", warmup_steps=cfg.warmup_steps, logging_steps=5,
+        save_strategy="steps", save_steps=max(1, cfg.save_steps), save_total_limit=max(1, cfg.save_total_limit),
         report_to=[], seed=cfg.seed, bf16=dev.precision == "bf16", fp16=dev.precision == "fp16",
         use_cpu=dev.device == "cpu", remove_unused_columns=False, dataloader_pin_memory=False,
     )
     trainer = Trainer(model=model, args=args, train_dataset=ds, data_collator=Collator(tok.pad_token_id),
                       callbacks=[Log()])
     t0 = time.time()
-    trainer.train()
+    trainer.train(resume_from_checkpoint=str(resume_from) if resume_from else None)
     wall = time.time() - t0
 
     out = ROOT / cfg.out
     model.save_pretrained(out)
     tok.save_pretrained(out)
     meta = {"config": asdict(cfg), "device": asdict(dev), "dataset": report, "trainable_params": n_train,
-            "total_params": n_all, "steps": steps, "wall_s": round(wall, 1), "loss_log": log}
+            "total_params": n_all, "steps": steps, "wall_s": round(wall, 1), "loss_log": log,
+            "checkpoint_dir": str(checkpoint_dir), "resumed_from": str(resume_from) if resume_from else None}
     (out / "train_meta.json").write_text(json.dumps(meta, indent=1, ensure_ascii=False), encoding="utf-8")
     print(f"saved adapter → {out}  ({wall / 60:.1f} min)")
     return meta
